@@ -64,7 +64,7 @@
   <header>
     <div class="header-top">
       <div class="logo">Ani<span>Pulse</span> RU</div>
-      <div style="font-size: 12px; color: var(--text-muted);">Shikimori + Anilibria</div>
+      <div style="font-size: 12px; color: var(--text-muted);">AniList + Anilibria</div>
     </div>
     <div class="search-box">
       <input type="text" id="searchInput" placeholder="Поиск на русском (Наруто, Блич, Магическая битва)..." />
@@ -73,10 +73,10 @@
   </header>
 
   <div class="tabs" id="genreTabs">
-    <button class="tab active" onclick="loadCatalog('status=ongoing&order=popularity', this)">Онгоинги</button>
-    <button class="tab" onclick="loadCatalog('order=popularity', this)">Популярное</button>
-    <button class="tab" onclick="loadCatalog('order=ranked', this)">Топ рейтинга</button>
-    <button class="tab" onclick="loadCatalog('status=anons&order=popularity', this)">Анонсы</button>
+    <button class="tab active" onclick="loadCatalog('ongoing', this)">Онгоинги</button>
+    <button class="tab" onclick="loadCatalog('popular', this)">Популярное</button>
+    <button class="tab" onclick="loadCatalog('top', this)">Топ рейтинга</button>
+    <button class="tab" onclick="loadCatalog('upcoming', this)">Анонсы</button>
   </div>
 
   <div id="statusBox" class="status-msg" style="display: none;">Загрузка...</div>
@@ -113,7 +113,7 @@
       <div class="modal-desc" id="mDesc"></div>
 
       <div class="modal-actions">
-        <a id="mShikiLink" class="btn-primary" href="#" target="_blank">Открыть на Shikimori</a>
+        <a id="mAniListLink" class="btn-primary" href="#" target="_blank">Открыть на AniList</a>
         <button class="btn-secondary" id="mFavBtn" onclick="toggleModalFav()">В избранное</button>
         <button class="btn-secondary" onclick="forceCloseModal()">Закрыть</button>
       </div>
@@ -126,8 +126,9 @@
   </nav>
 
   <script>
-    const SHIKI_BASE = 'https://shikimori.one';
-    const API_URL = `${SHIKI_BASE}/api/animes`;
+    // === НАСТРОЙКИ ANILIST ===
+    const ANILIST_API = 'https://graphql.anilist.co';
+    const ANILIST_BASE = 'https://anilist.co';
     const ANILIBRIA_API = 'https://anilibria.top/api/v1';
     const MALIBRIA_DB_URL = 'https://raw.githubusercontent.com/qt-kaneko/MALibria/db/mapped.json';
     const PROGRESS_KEY = 'anipulse_watch_progress';
@@ -147,7 +148,7 @@
 
     function updateFavCounter() { document.getElementById('favCount').textContent = favorites.length; }
     function showStatus(text) { const box = document.getElementById('statusBox'); box.textContent = text; box.style.display = text ? 'block' : 'none'; }
-    function cleanDescription(text) { return text ? text.replace(/\[.*?\]/g, '').trim() : 'Описание пока не добавлено.'; }
+    function cleanDescription(text) { return text ? text.replace(/<[^>]*>/g, '').trim() : 'Описание пока не добавлено.'; }
 
     async function loadAnilibriaMap() {
       if (anilibriaMap) return anilibriaMap;
@@ -171,48 +172,68 @@
       return null;
     }
 
-    // === ФУНКЦИЯ С ФОЛБЭКОМ ЧЕРЕЗ cors.dev ===
-    async function fetchShikimori(endpoint) {
-      const targetUrl = `${API_URL}${endpoint}`;
-
-      // 1. Пробуем напрямую
-      try {
-        const res = await fetch(targetUrl);
-        if (res.ok) return await res.json();
-        console.warn(`Прямой запрос вернул HTTP ${res.status}`);
-      } catch (e) {
-        console.warn('Прямой запрос заблокирован (CORS/Network):', e.message);
+    // === ОСНОВНАЯ ФУНКЦИЯ ДЛЯ ЗАПРОСОВ К ANILIST ===
+    async function fetchAniList(query, variables = {}) {
+      const res = await fetch(ANILIST_API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ query, variables })
+      });
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`AniList HTTP ${res.status}: ${errText.slice(0, 200)}`);
       }
-
-      // 2. Пробуем через cors.dev
-      try {
-        const proxyUrl = `https://proxy.cors.dev/${targetUrl}`;
-        const proxyRes = await fetch(proxyUrl);
-        if (!proxyRes.ok) throw new Error(`HTTP ${proxyRes.status}`);
-        console.log('Запрос выполнен через cors.dev');
-        return await proxyRes.json();
-      } catch (e) {
-        // 3. Последняя попытка — codetabs
-        try {
-          const fallbackUrl = `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(targetUrl)}`;
-          const fallbackRes = await fetch(fallbackUrl);
-          if (!fallbackRes.ok) throw new Error(`HTTP ${fallbackRes.status}`);
-          console.log('Запрос выполнен через codetabs');
-          return await fallbackRes.json();
-        } catch (e2) {
-          throw new Error(`Не удалось получить данные. cors.dev: ${e.message}. codetabs: ${e2.message}`);
-        }
-      }
+      const json = await res.json();
+      if (json.errors) throw new Error(json.errors.map(e => e.message).join('; '));
+      return json.data;
     }
 
-    async function loadCatalog(query = 'status=ongoing&order=popularity', btn = null) {
+    // GraphQL-фрагмент для карточки (одинаковый для всех списков)
+    const MEDIA_FRAGMENT = `
+      id
+      idMal
+      title { romaji english native }
+      description
+      coverImage { large extraLarge }
+      averageScore
+      episodes
+      status
+      format
+      startDate { year }
+      genres
+      siteUrl
+    `;
+
+    // === ЗАГРУЗКА КАТАЛОГА ===
+    const CATALOG_QUERIES = {
+      ongoing: {
+        query: `query ($page: Int) { Page(page: $page, perPage: 24) { media(type: ANIME, status: RELEASING, sort: POPULARITY_DESC) { ${MEDIA_FRAGMENT} } } }`,
+        variables: { page: 1 }
+      },
+      popular: {
+        query: `query ($page: Int) { Page(page: $page, perPage: 24) { media(type: ANIME, sort: POPULARITY_DESC) { ${MEDIA_FRAGMENT} } } }`,
+        variables: { page: 1 }
+      },
+      top: {
+        query: `query ($page: Int) { Page(page: $page, perPage: 24) { media(type: ANIME, sort: SCORE_DESC) { ${MEDIA_FRAGMENT} } } }`,
+        variables: { page: 1 }
+      },
+      upcoming: {
+        query: `query ($page: Int) { Page(page: $page, perPage: 24) { media(type: ANIME, status: NOT_YET_RELEASED, sort: POPULARITY_DESC) { ${MEDIA_FRAGMENT} } } }`,
+        variables: { page: 1 }
+      }
+    };
+
+    async function loadCatalog(type = 'ongoing', btn = null) {
       currentView = 'catalog'; updateNavUI();
       if (btn) { document.querySelectorAll('.tab').forEach(t => t.classList.remove('active')); btn.classList.add('active'); }
       document.getElementById('animeGrid').innerHTML = '';
       showStatus('Загружаем каталог...');
+
       try {
-        const data = await fetchShikimori(`?${query}&limit=24`);
-        currentList = Array.isArray(data) ? data : [];
+        const { query, variables } = CATALOG_QUERIES[type] || CATALOG_QUERIES.ongoing;
+        const data = await fetchAniList(query, variables);
+        currentList = data.Page.media || [];
         showStatus(currentList.length ? '' : 'Ничего не найдено');
         renderGrid(currentList);
       } catch (e) {
@@ -220,15 +241,18 @@
       }
     }
 
+    // === ПОИСК ===
     async function searchAnime() {
       const q = document.getElementById('searchInput').value.trim();
-      if (!q) return loadCatalog('status=ongoing&order=popularity');
+      if (!q) return loadCatalog('ongoing');
       currentView = 'catalog'; updateNavUI();
       document.getElementById('animeGrid').innerHTML = '';
       showStatus(`Ищем «${q}»...`);
+
+      const query = `query ($search: String, $page: Int) { Page(page: $page, perPage: 24) { media(type: ANIME, search: $search) { ${MEDIA_FRAGMENT} } } }`;
       try {
-        const data = await fetchShikimori(`?search=${encodeURIComponent(q)}&limit=24`);
-        currentList = Array.isArray(data) ? data : [];
+        const data = await fetchAniList(query, { search: q, page: 1 });
+        currentList = data.Page.media || [];
         showStatus(currentList.length ? '' : 'Ничего не найдено');
         renderGrid(currentList);
       } catch (e) {
@@ -236,15 +260,18 @@
       }
     }
 
+    // === ОТРИСОВКА КАРТОЧЕК ===
     function renderGrid(list) {
       const grid = document.getElementById('animeGrid'); grid.innerHTML = '';
       list.forEach(anime => {
         const isFav = favorites.some(f => f.id === anime.id);
         const card = document.createElement('div'); card.className = 'card'; card.onclick = () => openModal(anime.id);
-        const posterUrl = anime.image?.original ? `${SHIKI_BASE}${anime.image.original}` : '';
-        const score = anime.score && anime.score !== '0.0' ? `★ ${anime.score}` : 'Без оценки';
-        const episodes = anime.episodes ? `${anime.episodes} эп.` : `${anime.episodes_aired || '?'} эп.`;
-        const title = anime.russian || anime.name;
+
+        const posterUrl = anime.coverImage?.extraLarge || anime.coverImage?.large || '';
+        const score = anime.averageScore ? `★ ${(anime.averageScore / 10).toFixed(1)}` : 'Без оценки';
+        const episodes = anime.episodes ? `${anime.episodes} эп.` : '? эп.';
+        const title = anime.title?.romaji || anime.title?.english || anime.title?.native || 'Без названия';
+
         const savedEp = watchProgress[anime.id]?.episodeOrdinal;
         const progressBadge = savedEp ? `<div style="position:absolute;bottom:8px;left:8px;background:var(--accent);color:#fff;font-size:11px;font-weight:700;padding:2px 6px;border-radius:5px;">▶ ${savedEp} сер.</div>` : '';
 
@@ -257,12 +284,13 @@
           </div>
           <div class="card-info">
             <div class="card-title">${title}</div>
-            <div class="card-meta">${(anime.kind || 'TV').toUpperCase()} • ${episodes}</div>
+            <div class="card-meta">${(anime.format || 'TV').toUpperCase()} • ${episodes}</div>
           </div>`;
         grid.appendChild(card);
       });
     }
 
+    // === ИЗБРАННОЕ ===
     function toggleFav(event, id) {
       event.stopPropagation();
       const idx = favorites.findIndex(f => f.id === id);
@@ -284,8 +312,8 @@
       document.getElementById('navFavorites').classList.toggle('active', currentView === 'favorites');
     }
 
-    // === ПЛЕЕР ANILIBRIA ===
-    async function setupAnilibriaPlayer(shikimoriId, malId) {
+    // === ПЛЕЕР ANILIBRIA (без изменений, использует idMal) ===
+    async function setupAnilibriaPlayer(malId) {
       const playerSlot = document.getElementById('playerSlot');
       playerSlot.innerHTML = `<div style="font-size: 13px; color: var(--text-muted);">Ищем релиз в базе Anilibria...</div>`;
       document.getElementById('playerControls').style.display = 'none';
@@ -296,9 +324,12 @@
         return;
       }
 
-      const targetMalId = malId || shikimoriId;
-      const matches = db.filter(item => item.myanimelist_id == targetMalId);
+      if (!malId) {
+        playerSlot.innerHTML = `<div style="font-size: 13px; color: var(--text-muted);">У этого аниме нет MAL ID, плеер недоступен.</div>`;
+        return;
+      }
 
+      const matches = db.filter(item => item.myanimelist_id == malId);
       if (matches.length === 0) {
         playerSlot.innerHTML = `<div style="font-size: 13px; color: var(--text-muted);">Релиз не найден в озвучке Anilibria.</div>`;
         return;
@@ -311,11 +342,7 @@
           if (res.ok) {
             const release = await res.json();
             const label = release.name?.main || `Релиз #${match.anilibria_id}`;
-            voiceList.push({
-              anilibriaId: match.anilibria_id,
-              name: `AniLibria (${label})`,
-              releaseData: release
-            });
+            voiceList.push({ anilibriaId: match.anilibria_id, name: `AniLibria (${label})`, releaseData: release });
           }
         } catch (e) { console.warn(`Ошибка загрузки релиза ${match.anilibria_id}:`, e); }
       }
@@ -329,14 +356,13 @@
       const voiceSelect = document.getElementById('voiceSelect');
       voiceSelect.innerHTML = allVoices.map((v, i) => `<option value="${i}">${v.name}</option>`).join('');
 
-      const saved = watchProgress[shikimoriId];
+      const saved = watchProgress[selectedAnime.id];
       if (saved) {
         const savedVoiceIdx = allVoices.findIndex(v => v.anilibriaId === saved.anilibriaId);
         currentVoiceIndex = savedVoiceIdx !== -1 ? savedVoiceIdx : 0;
         voiceSelect.value = currentVoiceIndex;
       } else {
-        currentVoiceIndex = 0;
-        voiceSelect.value = 0;
+        currentVoiceIndex = 0; voiceSelect.value = 0;
       }
 
       activateVoice(currentVoiceIndex, saved ? saved.episodeOrdinal : null, saved ? saved.currentTime : null);
@@ -402,7 +428,6 @@
       const video = document.getElementById('videoPlayer');
 
       if (hlsInstance) hlsInstance.destroy();
-
       if (Hls.isSupported()) {
         hlsInstance = new Hls();
         hlsInstance.loadSource(hlsUrl);
@@ -425,9 +450,7 @@
       });
 
       video.addEventListener('ended', () => {
-        if (currentEpisodeIndex + 1 < currentEpisodes.length) {
-          playEpisode(currentEpisodeIndex + 1, 0);
-        }
+        if (currentEpisodeIndex + 1 < currentEpisodes.length) playEpisode(currentEpisodeIndex + 1, 0);
       });
 
       saveProgress();
@@ -480,6 +503,7 @@
       activateVoice(newVoiceIdx, currentEpOrdinal, 0);
     }
 
+    // === МОДАЛЬНОЕ ОКНО ===
     async function openModal(id) {
       document.getElementById('detailModal').classList.add('open');
       document.getElementById('mTitle').textContent = 'Загрузка...';
@@ -490,17 +514,23 @@
       allVoices = []; currentVoiceIndex = 0; currentEpisodes = []; currentEpisodeIndex = 0;
       document.getElementById('playerControls').style.display = 'none';
 
+      // Запрашиваем детальную информацию по ID
+      const query = `query ($id: Int) { Media(id: $id, type: ANIME) { ${MEDIA_FRAGMENT} } }`;
       try {
-        const anime = await fetchShikimori(`/${id}`);
+        const data = await fetchAniList(query, { id });
+        const anime = data.Media;
         selectedAnime = anime;
-        document.getElementById('mPoster').src = anime.image?.original ? `${SHIKI_BASE}${anime.image.original}` : '';
-        document.getElementById('mTitle').textContent = anime.russian || anime.name;
-        document.getElementById('mMeta').textContent = `${anime.aired_on ? anime.aired_on.slice(0, 4) : ''} • ${anime.episodes || '?'} эп. • Оценка: ${anime.score || '—'}`;
-        document.getElementById('mDesc').textContent = cleanDescription(anime.description);
-        document.getElementById('mShikiLink').href = `${SHIKI_BASE}${anime.url}`;
-        document.getElementById('mTags').innerHTML = (anime.genres || []).map(g => `<span class="tag">${g.russian || g.name}</span>`).join('');
 
-        setupAnilibriaPlayer(id, anime.myanimelist_id);
+        const posterUrl = anime.coverImage?.extraLarge || anime.coverImage?.large || '';
+        document.getElementById('mPoster').src = posterUrl;
+        document.getElementById('mTitle').textContent = anime.title?.romaji || anime.title?.english || anime.title?.native || 'Без названия';
+        document.getElementById('mMeta').textContent = `${anime.startDate?.year || ''} • ${anime.episodes || '?'} эп. • Оценка: ${anime.averageScore ? (anime.averageScore / 10).toFixed(1) : '—'}`;
+        document.getElementById('mDesc').textContent = cleanDescription(anime.description);
+        document.getElementById('mAniListLink').href = anime.siteUrl || `${ANILIST_BASE}/anime/${id}`;
+        document.getElementById('mTags').innerHTML = (anime.genres || []).map(g => `<span class="tag">${g}</span>`).join('');
+
+        // Запускаем плеер Anilibria по MAL ID
+        setupAnilibriaPlayer(anime.idMal);
         updateModalFavBtn();
       } catch (e) {
         document.getElementById('mTitle').textContent = 'Ошибка загрузки карточки';
@@ -527,7 +557,7 @@
 
     document.getElementById('searchInput').addEventListener('keypress', e => { if (e.key === 'Enter') searchAnime(); });
     updateFavCounter();
-    loadCatalog('status=ongoing&order=popularity');
+    loadCatalog('ongoing');
   </script>
 </body>
 </html>
