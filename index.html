@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>AniPulse RU — Каталог Аниме</title>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-  <!-- Eruda: консоль для отладки прямо на телефоне -->
+  <!-- Eruda: консоль для отладки. УДАЛИТЕ эти 2 строки, когда сайт заработает -->
   <script src="https://cdn.jsdelivr.net/npm/eruda"></script>
   <script>eruda.init();</script>
   <style>
@@ -171,25 +171,37 @@
       return null;
     }
 
-    // === НОВАЯ ФУНКЦИЯ С ПРОКСИ CODETABS ===
+    // === ФУНКЦИЯ С ФОЛБЭКОМ ЧЕРЕЗ cors.dev ===
     async function fetchShikimori(endpoint) {
       const targetUrl = `${API_URL}${endpoint}`;
-      let directError = '';
+
+      // 1. Пробуем напрямую
       try {
         const res = await fetch(targetUrl);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return await res.json();
-      } catch (error) {
-        directError = error.message;
-        console.warn('Прямой запрос не удался:', directError);
+        if (res.ok) return await res.json();
+        console.warn(`Прямой запрос вернул HTTP ${res.status}`);
+      } catch (e) {
+        console.warn('Прямой запрос заблокирован (CORS/Network):', e.message);
       }
-      // Пробуем через codetabs proxy
+
+      // 2. Пробуем через cors.dev
       try {
-        const proxyRes = await fetch(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(targetUrl)}`);
+        const proxyUrl = `https://proxy.cors.dev/${targetUrl}`;
+        const proxyRes = await fetch(proxyUrl);
         if (!proxyRes.ok) throw new Error(`HTTP ${proxyRes.status}`);
+        console.log('Запрос выполнен через cors.dev');
         return await proxyRes.json();
-      } catch (proxyError) {
-        throw new Error(`Прямой запрос: ${directError}. Через прокси: ${proxyError.message}`);
+      } catch (e) {
+        // 3. Последняя попытка — codetabs
+        try {
+          const fallbackUrl = `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(targetUrl)}`;
+          const fallbackRes = await fetch(fallbackUrl);
+          if (!fallbackRes.ok) throw new Error(`HTTP ${fallbackRes.status}`);
+          console.log('Запрос выполнен через codetabs');
+          return await fallbackRes.json();
+        } catch (e2) {
+          throw new Error(`Не удалось получить данные. cors.dev: ${e.message}. codetabs: ${e2.message}`);
+        }
       }
     }
 
