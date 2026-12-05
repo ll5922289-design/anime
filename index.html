@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>AniPulse RU — Каталог Аниме</title>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
+  <!-- Eruda: консоль для отладки прямо на телефоне -->
+  <script src="https://cdn.jsdelivr.net/npm/eruda"></script>
+  <script>eruda.init();</script>
   <style>
     :root { --bg: #0f1014; --surface: #181a20; --surface-hover: #22252e; --accent: #ff4757; --text: #ffffff; --text-muted: #9aa0a6; --radius: 14px; }
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -54,7 +57,7 @@
     .bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; background: rgba(24, 26, 32, 0.96); backdrop-filter: blur(10px); border-top: 1px solid rgba(255, 255, 255, 0.06); display: flex; justify-content: space-around; padding: 10px 0; z-index: 150; }
     .nav-item { background: none; border: none; color: var(--text-muted); font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 4px; cursor: pointer; }
     .nav-item.active { color: var(--accent); font-weight: 600; }
-    .status-msg { text-align: center; padding: 40px 20px; color: var(--text-muted); font-size: 15px; }
+    .status-msg { text-align: center; padding: 40px 20px; color: var(--text-muted); font-size: 15px; word-break: break-word; }
   </style>
 </head>
 <body>
@@ -125,7 +128,6 @@
   <script>
     const SHIKI_BASE = 'https://shikimori.one';
     const API_URL = `${SHIKI_BASE}/api/animes`;
-    const PROXY_URL = 'https://corsproxy.io/?';
     const ANILIBRIA_API = 'https://anilibria.top/api/v1';
     const MALIBRIA_DB_URL = 'https://raw.githubusercontent.com/qt-kaneko/MALibria/db/mapped.json';
     const PROGRESS_KEY = 'anipulse_watch_progress';
@@ -149,50 +151,77 @@
 
     async function loadAnilibriaMap() {
       if (anilibriaMap) return anilibriaMap;
-      try {
-        const res = await fetch(MALIBRIA_DB_URL);
-        anilibriaMap = await res.json();
-        return anilibriaMap;
-      } catch (e) {
-        console.error('Не удалось загрузить базу MALibria:', e);
-        return null;
+      const urls = [
+        'https://raw.githubusercontent.com/qt-kaneko/MALibria/db/mapped.json',
+        'https://cdn.jsdelivr.net/gh/qt-kaneko/MALibria@db/mapped.json'
+      ];
+      for (const url of urls) {
+        try {
+          const res = await fetch(url);
+          if (res.ok) {
+            anilibriaMap = await res.json();
+            console.log('База MALibria успешно загружена с', url);
+            return anilibriaMap;
+          }
+        } catch (e) {
+          console.warn('Не удалось загрузить базу с', url, e);
+        }
       }
+      console.error('Не удалось загрузить базу MALibria со всех источников.');
+      return null;
     }
 
+    // === НОВАЯ ФУНКЦИЯ С ПРОКСИ CODETABS ===
     async function fetchShikimori(endpoint) {
       const targetUrl = `${API_URL}${endpoint}`;
+      let directError = '';
       try {
         const res = await fetch(targetUrl);
-        if (!res.ok) throw new Error();
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return await res.json();
       } catch (error) {
-        const proxyRes = await fetch(PROXY_URL + encodeURIComponent(targetUrl));
+        directError = error.message;
+        console.warn('Прямой запрос не удался:', directError);
+      }
+      // Пробуем через codetabs proxy
+      try {
+        const proxyRes = await fetch(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(targetUrl)}`);
+        if (!proxyRes.ok) throw new Error(`HTTP ${proxyRes.status}`);
         return await proxyRes.json();
+      } catch (proxyError) {
+        throw new Error(`Прямой запрос: ${directError}. Через прокси: ${proxyError.message}`);
       }
     }
 
     async function loadCatalog(query = 'status=ongoing&order=popularity', btn = null) {
       currentView = 'catalog'; updateNavUI();
       if (btn) { document.querySelectorAll('.tab').forEach(t => t.classList.remove('active')); btn.classList.add('active'); }
-      document.getElementById('animeGrid').innerHTML = ''; showStatus('Загружаем каталог...');
+      document.getElementById('animeGrid').innerHTML = '';
+      showStatus('Загружаем каталог...');
       try {
         const data = await fetchShikimori(`?${query}&limit=24`);
         currentList = Array.isArray(data) ? data : [];
         showStatus(currentList.length ? '' : 'Ничего не найдено');
         renderGrid(currentList);
-      } catch (e) { showStatus('Ошибка загрузки Shikimori API.'); }
+      } catch (e) {
+        showStatus('❌ ' + e.message);
+      }
     }
 
     async function searchAnime() {
       const q = document.getElementById('searchInput').value.trim();
       if (!q) return loadCatalog('status=ongoing&order=popularity');
-      currentView = 'catalog'; updateNavUI(); document.getElementById('animeGrid').innerHTML = ''; showStatus(`Ищем «${q}»...`);
+      currentView = 'catalog'; updateNavUI();
+      document.getElementById('animeGrid').innerHTML = '';
+      showStatus(`Ищем «${q}»...`);
       try {
         const data = await fetchShikimori(`?search=${encodeURIComponent(q)}&limit=24`);
         currentList = Array.isArray(data) ? data : [];
         showStatus(currentList.length ? '' : 'Ничего не найдено');
         renderGrid(currentList);
-      } catch (e) { showStatus('Ошибка поиска.'); }
+      } catch (e) {
+        showStatus('❌ ' + e.message);
+      }
     }
 
     function renderGrid(list) {
@@ -463,6 +492,7 @@
         updateModalFavBtn();
       } catch (e) {
         document.getElementById('mTitle').textContent = 'Ошибка загрузки карточки';
+        document.getElementById('mDesc').textContent = '❌ ' + e.message;
       }
     }
 
